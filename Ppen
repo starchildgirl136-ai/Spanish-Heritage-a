@@ -1,0 +1,375 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import matplotlib.pyplot as plt
+from scipy import optimize
+from sklearn.preprocessing import PolynomialFeatures
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import r2_score
+import io
+from datetime import datetime, timedelta
+import warnings
+warnings.filterwarnings('ignore')
+
+from data_fetcher import DataFetcher
+from analysis_engine import AnalysisEngine
+from utils import create_printer_friendly_report, format_equation
+
+# Page configuration
+st.set_page_config(
+    page_title="Latin American Historical Data Analysis",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# Initialize session state
+if 'data_fetcher' not in st.session_state:
+    st.session_state.data_fetcher = DataFetcher()
+if 'analysis_engine' not in st.session_state:
+    st.session_state.analysis_engine = AnalysisEngine()
+if 'current_data' not in st.session_state:
+    st.session_state.current_data = None
+if 'regression_model' not in st.session_state:
+    st.session_state.regression_model = None
+
+st.title("📊 Latin American Historical Data Analysis")
+st.markdown("### Polynomial Regression Analysis for Mexico, Brazil, and Argentina")
+
+# Sidebar controls
+st.sidebar.header("Analysis Configuration")
+
+# Data category selection
+categories = {
+    "Population": "SP.POP.TOTL",
+    "Unemployment Rate": "SL.UEM.TOTL.ZS", 
+    "Education Levels": "SE.XPD.TOTL.GD.ZS",  # Education expenditure as proxy
+    "Life Expectancy": "SP.DYN.LE00.IN",
+    "GDP per Capita": "NY.GDP.PCAP.CD",  # Average wealth proxy
+    "GNI per Capita": "NY.GNP.PCAP.CD",  # Average income proxy
+    "Birth Rate": "SP.DYN.CBRT.IN",
+    "Net Migration": "SM.POP.NETM",  # Immigration proxy
+    "Homicide Rate": "VC.IHR.PSRC.P5"  # Murder rate
+}
+
+selected_category = st.sidebar.selectbox(
+    "Select Data Category:",
+    list(categories.keys())
+)
+
+# Country selection
+countries = {
+    "Mexico": "MEX",
+    "Brazil": "BRA", 
+    "Argentina": "ARG"
+}
+
+selected_countries = st.sidebar.multiselect(
+    "Select Countries:",
+    list(countries.keys()),
+    default=["Mexico"]
+)
+
+# Time increment selection
+time_increment = st.sidebar.slider(
+    "Time Increment (years):",
+    min_value=1,
+    max_value=10,
+    value=5
+)
+
+# Polynomial degree
+poly_degree = st.sidebar.slider(
+    "Polynomial Degree:",
+    min_value=3,
+    max_value=8,
+    value=3
+)
+
+# Extrapolation years
+extrapolate_years = st.sidebar.slider(
+    "Extrapolation Years:",
+    min_value=0,
+    max_value=50,
+    value=10
+)
+
+if st.sidebar.button("Load Data and Analyze"):
+    if not selected_countries:
+        st.error("Please select at least one country.")
+    else:
+        with st.spinner("Fetching historical data..."):
+            try:
+                # Fetch data
+                indicator_code = categories[selected_category]
+                data = st.session_state.data_fetcher.fetch_data(
+                    [countries[country] for country in selected_countries],
+                    indicator_code,
+                    start_year=1955,
+                    end_year=2024
+                )
+                
+                if data is not None and not data.empty:
+                    st.session_state.current_data = data
+                    st.success("Data loaded successfully!")
+                else:
+                    st.error("No data available for the selected parameters.")
+                    
+
+# Main content area
+if st.session_state.current_data is not None:
+    data = st.session_state.current_data
+    
+    # Display raw data table
+    st.header("📋 Raw Historical Data")
+    
+    # Make data editable
+    edited_data = st.data_editor(
+        data,
+        use_container_width=True,
+        num_rows="dynamic"
+    )
+    
+    # Update data if edited
+    if not edited_data.equals(data):
+        st.session_state.current_data = edited_data
+        data = edited_data
+    
+    # Perform regression analysis
+    st.header("📈 Regression Analysis")
+    
+    # Create visualization
+    fig = go.Figure()
+    
+    # Colors for different countries
+    colors = ['#A44B01', '#FF321F', '#FF07B']
+    
+    regression_results = {}
+    
+    for i, country in enumerate(selected_countries):
+        country_code = countries[country]
+        if country_code in data.columns:
+            # Filter data by time increment
+            country_data = data[['year', country_code]].dropna()
+            if len(country_data) == 0:
+                continue
+                
+            # Apply time increment filter
+            filtered_data = country_data[country_data['year'] % time_increment == 0].copy()
+            
+            if len(filtered_data) < 4:  # Need at least 4 points for polynomial regression
+                filtered_data = country_data.copy()
+            
+            X = filtered_data['year'].values
+            y = filtered_data[country_code].values
+            
+            if len(X) < poly_degree + 1:
+                st.warning(f"Not enough data points for {country} to fit degree {poly_degree} polynomial. Using available data.")
+                actual_degree = max(1, len(X) - 1)
+            else:
+                actual_degree = poly_degree
+            
+            # Fit polynomial regression
+            coeffs = np.polyfit(X, y, actual_degree)
+            poly_func = np.poly1d(coeffs)
+            
+            # Store regression results
+            regression_results[country] = {
+                'coeffs': coeffs,
+                'poly_func': poly_func,
+                'X': X,
+                'y': y,
+                'degree': actual_degree
+            }
+            
+            # Create extended range for plotting (including extrapolation)
+            x_min, x_max = X.min(), X.max()
+            x_extended = np.linspace(x_min, x_max + extrapolate_years, 300)
+            y_pred_extended = poly_func(x_extended)
+            
+            # Split into historical and extrapolated parts
+            x_historical = x_extended[x_extended <= x_max]
+            y_historical = y_pred_extended[x_extended <= x_max]
+            x_extrapolated = x_extended[x_extended > x_max]
+            y_extrapolated = y_pred_extended[x_extended > x_max]
+            
+            # Add scatter plot
+            fig.add_trace(go.Scatter(
+                x=X,
+                y=y,
+                mode='markers',
+                name=f'{country} (Data)',
+                marker=dict(color=colors[i % len(colors)], size=8),
+                showlegend=True
+            ))
+            
+            # Add historical regression line
+            fig.add_trace(go.Scatter(
+                x=x_historical,
+                y=y_historical,
+                mode='lines',
+                name=f'{country} (Regression)',
+                line=dict(color=colors[i % len(colors)], width=3),
+                showlegend=True
+            ))
+            
+            # Add extrapolated line
+            if len(x_extrapolated) > 0:
+                fig.add_trace(go.Scatter(
+                    x=x_extrapolated,
+                    y=y_extrapolated,
+                    mode='lines',
+                    name=f'{country} (Extrapolation)',
+                    line=dict(color=colors[i % len(colors)], width=2, dash='dash'),
+                    showlegend=True
+                ))
+    
+    fig.update_layout(
+        title=f'{selected_category} - Polynomial Regression Analysis',
+        xaxis_title='Year',
+        yaxis_title=selected_category,
+        hovermode='x unified',
+        height=600
+    )
+    
+    st.plotly_chart(fig, use_container_width=True)
+    
+    # Display regression equations
+    st.header("📐 Regression Equations")
+    
+    for country, results in regression_results.items():
+        equation = format_equation(results['coeffs'], results['degree'])
+        r2 = r2_score(results['y'], results['poly_func'](results['X']))
+        
+        st.subheader(f"{country}")
+        st.latex(equation)
+        st.write(f"**R² Score:** {r2:.4f}")
+    
+    # Function Analysis
+    st.header("🔍 Function Analysis")
+    
+    for country, results in regression_results.items():
+        st.subheader(f"Analysis for {country}")
+        
+        analysis = st.session_state.analysis_engine.analyze_function(
+            results['poly_func'], 
+            results['coeffs'],
+            results['X'].min(),
+            results['X'].max(),
+            country,
+            selected_category
+        )
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            st.write("**Critical Points:**")
+            for point in analysis['critical_points']:
+                st.write(f"- {point}")
+            
+            st.write("**Intervals:**")
+            for interval in analysis['intervals']:
+                st.write(f"- {interval}")
+        
+        with col2:
+            st.write("**Domain and Range:**")
+            st.write(f"- {analysis['domain']}")
+            st.write(f"- {analysis['range']}")
+            
+            st.write("**Rate Analysis:**")
+            for rate in analysis['rate_analysis']:
+                st.write(f"- {rate}")
+        
+        st.write("**Historical Context:**")
+        st.write(analysis['historical_context'])
+    
+    # Interpolation/Extrapolation Calculator
+    st.header("🎯 Value Calculator")
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.subheader("Interpolation/Extrapolation")
+        calc_country = st.selectbox("Select Country:", selected_countries, key="calc_country")
+        calc_year = st.number_input("Enter Year:", min_value=1900, max_value=2100, value=2030)
+        
+        if st.button("Calculate Value"):
+            if calc_country in regression_results:
+                poly_func = regression_results[calc_country]['poly_func']
+                predicted_value = poly_func(calc_year)
+                
+                data_range = regression_results[calc_country]['X']
+                calc_type = "Interpolation" if data_range.min() <= calc_year <= data_range.max() else "Extrapolation"
+                
+                st.write(f"**{calc_type} Result:**")
+                st.write(f"In {calc_year}, the {selected_category.lower()} for {calc_country} is predicted to be: **{predicted_value:,.2f}**")
+    
+    with col2:
+        st.subheader("Average Rate of Change")
+        rate_country = st.selectbox("Select Country:", selected_countries, key="rate_country")
+        year1 = st.number_input("Start Year:", min_value=1900, max_value=2100, value=2000)
+        year2 = st.number_input("End Year:", min_value=1900, max_value=2100, value=2020)
+        
+        if st.button("Calculate Rate"):
+            if rate_country in regression_results and year2 > year1:
+                poly_func = regression_results[rate_country]['poly_func']
+                val1 = poly_func(year1)
+                val2 = poly_func(year2)
+                rate = (val2 - val1) / (year2 - year1)
+                
+                st.write(f"**Average Rate of Change:**")
+                st.write(f"From {year1} to {year2}, the {selected_category.lower()} for {rate_country} changed at an average rate of **{rate:.4f} per year**")
+    
+    # US Latin Groups Comparison (simulated data structure)
+    st.header("🇺🇸 US Latin Groups Comparison")
+    st.info("This section would compare data for different Latin American origin groups within the United States. Data would be sourced from US Census Bureau and other federal statistics.")
+    
+    # Printer-friendly export
+    st.header("🖨️ Export Results")
+    
+    if st.button("Generate Printer-Friendly Report"):
+        report = create_printer_friendly_report(
+            selected_category,
+            selected_countries,
+            regression_results,
+            data
+        )
+        
+        st.download_button(
+            label="Download Report",
+            data=report,
+            file_name=f"regression_analysis_{selected_category.lower().replace(' ', '_')}.txt",
+            mime="text/plain"
+        )
+
+else:
+    st.info("👆 Please configure your analysis parameters in the sidebar and click 'Load Data and Analyze' to begin.")
+    
+    # Display sample information
+    st.header("📖 About This Application")
+    
+    st.markdown("""
+    This application provides comprehensive polynomial regression analysis for historical data from the three wealthiest Latin American countries:
+    
+    - 🇲🇽 **Mexico**
+    - 🇧🇷 **Brazil** 
+    - 🇦🇷 **Argentina**
+    
+    **Features:**
+    - Historical data analysis across 9 different categories
+    - Polynomial regression modeling (degree 3+)
+    - Interactive data visualization with extrapolation
+    - Comprehensive function analysis including critical points and rate analysis
+    - Multi-country comparison capabilities
+    - Interpolation and extrapolation calculators
+    - Printer-friendly report generation
+    
+    **Data Sources:**
+    - World Bank Open Data
+    - UNESCO Statistics
+    - UN Population Division
+    - Various international statistical organizations
+    """)
